@@ -365,50 +365,52 @@ sub get_encoding {
     }
 }
 
-# Let a supporting target pg_upgrade determine the control-data settings that
-# must match. Debian still selects encoding and locales from maintenance_db.
-# Run the printer as the source owner and give it a writable log directory.
+# Capture pg_upgrade output as the source owner, keeping diagnostics separate.
+# Arguments: <pg_upgrade> <working directory or undef> <options ...>
+sub pg_upgrade_output {
+    my ($pg_upgrade, $workdir, @options) = @_;
+    my ($errors) = tempfile('pg_upgradecluster.XXXXXX', TMPDIR => 1, UNLINK => 1);
+    my $pid = open(my $stdout, '-|');
+    defined $pid or error "Could not fork pg_upgrade: $!";
+    if (!$pid) {
+        open STDERR, '>&', $errors or error "Could not redirect pg_upgrade diagnostics: $!";
+        change_ugid $info{'owneruid'}, $info{'ownergid'};
+        if (defined $workdir) {
+            chdir $workdir or error "Could not enter $workdir: $!";
+        }
+        exec $pg_upgrade, @options or error "Could not execute $pg_upgrade: $!";
+    }
+    local $/;
+    my $output = <$stdout> // '';
+    return $output if close $stdout;
+
+    seek $errors, 0, 0;
+    my $diagnostics = <$errors> // '';
+    my $logs = defined $workdir ? "\nInitialization logs are in $workdir\n" : '';
+    error "Could not read initialization options from $pg_upgrade:\n$diagnostics$logs";
+}
+
+# Get matching WAL segment size and checksum options from pg_upgrade.
+# Arguments: <pg_upgrade> <old bindir> <socket directory>
+# Returns: initdb arguments, or an empty list if unsupported.
 sub get_initdb_options {
     my ($pg_upgrade, $old_bindir, $socketdir) = @_;
     return unless $pg_upgrade;
-    my $workdir;
-
-    my $read_output = sub {
-        my @command = @_;
-        my ($errors) = tempfile('pg_upgradecluster.XXXXXX', TMPDIR => 1, UNLINK => 1);
-        my $pid = open(my $output, '-|');
-        defined $pid or error "Could not fork pg_upgrade: $!";
-        if (!$pid) {
-            open STDERR, '>&', $errors or error "Could not redirect pg_upgrade diagnostics: $!";
-            change_ugid $info{'owneruid'}, $info{'ownergid'};
-            chdir $workdir or error "Could not enter $workdir: $!" if defined $workdir;
-            exec @command or error "Could not execute $pg_upgrade: $!";
-        }
-        local $/;
-        my $result = <$output> // '';
-        unless (close $output) {
-            seek $errors, 0, 0;
-            my $diagnostics = <$errors> // '';
-            my $logs = defined $workdir ? "\nInitialization logs are in $workdir\n" : '';
-            error "Could not read initialization options from $pg_upgrade:\n$diagnostics$logs";
-        }
-        return $result;
-    };
-
-    my $help = $read_output->($pg_upgrade, '--help');
+    my $help = pg_upgrade_output($pg_upgrade, undef, '--help');
     return unless $help =~ /--print-initdb-options/;
 
-    $workdir = tempdir("/var/log/postgresql/pg_upgradecluster-initdb-$version-$newversion.XXXX");
+    # The printer needs a log directory writable by the source owner.
+    my $workdir = tempdir("/var/log/postgresql/pg_upgradecluster-initdb-$version-$newversion.XXXX");
     if ($> == 0) {
         chown $info{'owneruid'}, $info{'ownergid'}, $workdir
             or error "Could not set ownership of $workdir: $!";
     }
-    my @command = ($pg_upgrade, '--print-initdb-options',
+    my @options = ('--print-initdb-options',
         '-b', ($old_bindir || "$PgCommon::binroot$version/bin"),
         '-d', ($version <= 9.1 ? $info{'pgdata'} : $info{'configdir'}),
         '-p', $info{'port'}, '--socketdir', $socketdir);
-    push @command, '-o', "-D $info{configdir}" if $version <= 9.1;
-    my $output = $read_output->(@command);
+    push @options, '-o', "-D $info{configdir}" if $version <= 9.1;
+    my $output = pg_upgrade_output($pg_upgrade, $workdir, @options);
     error "Invalid initialization options from $pg_upgrade"
         unless $output =~ /\A[^\0\r\n]+\r?\n\z/;
     my @arguments = shellwords($output);
@@ -424,7 +426,7 @@ sub get_initdb_options {
     my @checksums = map { /\A(--(?:no-)?data-checksums)\z/ ? $1 : () } @arguments;
     error "Expected one checksum setting from $pg_upgrade" unless @checksums == 1;
     rmdir $workdir;
-    return ["--wal-segsize=$wal[0]", $checksums[0]];
+    return ("--wal-segsize=$wal[0]", $checksums[0]);
 }
 
 # RedHat's run-parts doesn't support any options, supply a minimalistic implementation here
@@ -583,12 +585,12 @@ print "Upgrading cluster $version/$cluster to $newversion/$newcluster ...\n";
 
 # Keep dump-method policy and fall back for targets without the printer.
 my $oldsocket = get_cluster_socketdir $version, $cluster;
-my $source_initdb_options;
+my @source_initdb_options;
 if ($method eq 'upgrade') {
-    $source_initdb_options = get_initdb_options(
+    @source_initdb_options = get_initdb_options(
         get_program_path('pg_upgrade', $newversion), $old_bindir, $oldsocket);
 }
-my $oldcontrol = get_cluster_controldata ($version, $cluster) unless $source_initdb_options;
+my $oldcontrol = get_cluster_controldata ($version, $cluster) unless @source_initdb_options;
 
 my $owner = getpwuid $info{'owneruid'};
 error 'could not get name of cluster owner' unless $owner;
@@ -649,8 +651,8 @@ push @argv, ('--locale-provider', $old_locale_provider) if $old_locale_provider;
 push @argv, ($old_locale_provider eq 'builtin' ? '--builtin-locale' : '--icu-locale', $old_db_locale)
     if $old_db_locale;
 push @argv, ('--icu-rules', $old_icu_rules) if $old_icu_rules;
-if ($source_initdb_options) {
-    push @argv, @$source_initdb_options;
+if (@source_initdb_options) {
+    push @argv, @source_initdb_options;
 } elsif ($oldcontrol->{'Data page checksum version'} or (defined $data_checksums and $data_checksums == 1)) { # oldcontrol 0 = off
     # enable data checksums if the old cluster had them
     push @argv, ('--data-checksums');

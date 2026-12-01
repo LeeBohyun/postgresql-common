@@ -1374,8 +1374,8 @@ sub get_db_locales {
     my $datlocale = $version >= 17 ? "datlocale" : $version >= 15 ? "daticulocale" : "NULL";
     my $daticurules = $version >= 16 ? "daticurules" : "NULL";
 
-    # NUL separators preserve pipes and newlines in ICU rules. Keep the old
-    # output format for versions predating the supported pg_upgrade sources.
+    # NUL separators preserve pipes and newlines in ICU rules.
+    # Keep the existing output format for psql versions before PostgreSQL 10.
     my @format = $version >= 10 ? ('-z', '-0') : ();
     open PSQL, '-|', $psql, '-h', $socketdir, '-p', $port, @format, '-AXtc',
         "SELECT datctype, datcollate, $datlocprovider, $datlocale, $daticurules FROM pg_database where datname = current_database()", $db or
